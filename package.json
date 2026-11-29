@@ -1,0 +1,27 @@
+{
+  "name": "ai-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build:daemon": "esbuild daemon/src/index.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/daemon.mjs",
+    "build:web": "vite build --config web/vite.config.ts",
+    "build": "npm run build:daemon && npm run build:web",
+    "start": "node dist/daemon.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.1.4",
+    "@types/react-dom": "^19.1.4",
+    "@vitejs/plugin-react": "^4.5.0",
+    "esbuild": "^0.25.4",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}
