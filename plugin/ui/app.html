@@ -3,10 +3,58 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
     <title>ai-workbench</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root" class="app-shell">
+      <header id="slot-topbar" class="topbar" role="banner"></header>
+      <div id="slot-toast" class="toast-region" aria-live="polite" aria-atomic="false"></div>
+      <section id="slot-drawer" class="config-drawer" hidden inert aria-label="空间与工作流设置"></section>
+      <div id="slot-planbar" class="plan-bar" hidden></div>
+
+      <main id="slot-workspace" class="workspace-stage" hidden>
+        <nav id="slot-steps" class="step-strip-pane" aria-label="任务步骤"></nav>
+        <section id="slot-detail" class="detail-stage" aria-label="任务详情">
+          <div id="slot-detail-header" class="detail-header"></div>
+          <div id="slot-detail-tabs" class="detail-tabs" role="tablist" aria-label="详情视图"></div>
+          <div id="slot-detail-body" class="detail-body">
+            <div id="panel-deliverables" class="tab-panel" role="tabpanel" aria-labelledby="tab-deliverables" hidden></div>
+            <div id="panel-logs" class="tab-panel tab-panel-logs" role="tabpanel" aria-labelledby="tab-logs" hidden>
+              <div id="slot-log-banners" class="log-banners"></div>
+              <div id="slot-log-card" class="log-stream-card">
+                <div id="slot-log-toolbar" class="log-toolbar"></div>
+                <div class="log-viewport-wrap">
+                  <div id="slot-log-viewport" class="log-viewport" role="log" aria-live="off"></div>
+                  <button type="button" id="btn-jump-bottom" class="jump-bottom-pill" hidden aria-label="滚动到最新日志"></button>
+                </div>
+              </div>
+              <div id="slot-resume-bar" class="resume-bar-wrap" hidden>
+                <div class="resume-bar">
+                  <textarea
+                    id="resumeInput"
+                    class="field-textarea resume-input"
+                    rows="1"
+                    placeholder="在当前会话中追加指令…（Enter 发送，Shift+Enter 换行）"
+                    aria-label="在当前会话中追加续跑指令"
+                  ></textarea>
+                  <div class="resume-actions">
+                    <button type="button" id="btn-resume-send" class="btn btn-cta btn-sm" data-action="resume-task">追问</button>
+                    <button type="button" id="btn-fresh-rerun" class="btn btn-ghost btn-sm" data-action="fresh-rerun" title="放弃旧会话，以全新上下文重新执行">重跑</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div id="panel-changes" class="tab-panel" role="tabpanel" aria-labelledby="tab-changes" hidden></div>
+            <div id="panel-config" class="tab-panel" role="tabpanel" aria-labelledby="tab-config" hidden></div>
+          </div>
+        </section>
+      </main>
+
+      <section id="slot-empty" class="empty-stage" aria-label="空间引导"></section>
+      <div id="slot-switcher" class="switcher-popover" hidden inert role="dialog" aria-label="切换工作空间与工作流"></div>
+      <div id="slot-overlay" class="overlay-root" hidden inert></div>
+    </div>
     <script type="module" src="/src/main.ts"></script>
   </body>
 </html>

@@ -298,6 +298,93 @@ export const BUILTIN_TEMPLATES: WorkflowTemplate[] = [
     ],
   },
   {
+    id: "tpl_knowledge_distill",
+    name: "资料提炼与结构化知识归档",
+    description: "核心信息抽取 → 原子化笔记卡片与知识索引（兼容 Obsidian） → 速查行动清单",
+    spaceKind: "knowledge",
+    builtin: true,
+    concurrencyMode: "serial",
+    maxConcurrency: 2,
+    useWorktree: false,
+    tasks: [
+      {
+        title: "核心信息抽取与观点梳理",
+        role: "信息提炼师",
+        description: "阅读当前空间资料或围绕主题提取核心事实、概念定义与关键论据",
+        prompt:
+          "请围绕以下主题或当前工作目录中的已有笔记与资料进行深度提炼：\n{{goal}}\n\n要求：\n1. 抽离核心概念、关键数据、事实结论与代表性观点，去重合并冗长内容。\n2. 明确标注待核实信息与关键引用来源（若是本地文件请标明相对路径）。\n3. 将梳理结果保存为当前工作目录下的 `notes-raw.md`。",
+        acceptanceCriteria: "输出逻辑清晰、无冗余的 notes-raw.md 核心摘要",
+        sandbox: "workspace-write",
+        dependsOnIndices: [],
+      },
+      {
+        title: "主题卡片化与知识图谱索引",
+        role: "知识架构师",
+        description: "将零散摘要重组为结构化知识条目、标签与双向关联索引 knowledge-base.md",
+        prompt:
+          "请基于上游提炼的 `notes-raw.md`，围绕「{{goal}}」构建可长期复用的结构化知识文档。\n\n要求：\n1. 使用清晰的层级标题、YAML frontmatter（title / tags / updated）与双链索引风格（兼容 Obsidian `[[主题]]`）。\n2. 按「背景脉络 → 核心原理/框架 → 案例与反例 → 关联延伸」组织卡片，避免流水账。\n3. 保存为当前工作目录下的 `knowledge-base.md`。",
+        acceptanceCriteria: "生成带标签与结构化索引的 knowledge-base.md 知识文档",
+        sandbox: "workspace-write",
+        dependsOnIndices: [0],
+        injectUpstreamContext: true,
+      },
+      {
+        title: "一页纸速查与可执行清单",
+        role: "效率助理",
+        description: "提炼高频速查卡片、常见误区与下一步行动项 action-index.md",
+        prompt:
+          "请基于上游沉淀的 `knowledge-base.md`，围绕「{{goal}}」输出一份精炼的一页纸速查表与行动清单。\n\n要求：\n1. 包含 5~8 条核心要点速记、3 个常见误区警示与带优先级的 Checkbox 行动项。\n2. 保存为 `action-index.md`，并在最终回复中给出最精华的复习导览。",
+        acceptanceCriteria: "产出可直接用于回顾与执行的 action-index.md",
+        sandbox: "workspace-write",
+        dependsOnIndices: [1],
+        injectUpstreamContext: true,
+      },
+    ],
+  },
+  {
+    id: "tpl_weekly_review",
+    name: "周期复盘与行动计划拆解",
+    description: "并行完成成果盘点与卡点诊断，最后汇聚生成可归档复盘报告与下阶段行动看板",
+    spaceKind: "knowledge",
+    builtin: true,
+    concurrencyMode: "parallel",
+    maxConcurrency: 2,
+    useWorktree: false,
+    tasks: [
+      {
+        title: "成果盘点与有效经验归因",
+        role: "复盘教练",
+        description: "系统梳理已完成里程碑、量化产出与值得复制的成功做法",
+        prompt:
+          "请作为复盘教练，围绕以下周期复盘素材或目标进行成果盘点：\n{{goal}}\n\n要求：\n1. 按重要度梳理核心产出、推进进度与关键里程碑。\n2. 提炼 3 条真正起作用的有效做法或杠杆动作，说明其可复用条件。\n3. 输出结构清晰的 Markdown 盘点摘要。",
+        acceptanceCriteria: "清晰量化阶段进展并提炼可复制经验",
+        sandbox: "read-only",
+        dependsOnIndices: [],
+      },
+      {
+        title: "卡点诊断与低效事项清理",
+        role: "效率诊断师",
+        description: "定位延期根因、阻塞依赖与精力黑洞，识别应停止或简化的事项",
+        prompt:
+          "请作为效率诊断师，围绕以下周期情况进行冷静客观的问题排查：\n{{goal}}\n\n要求：\n1. 找出未完成或推进缓慢事项的真实根因（目标模糊、依赖阻塞、估算偏差或精力分散）。\n2. 列出应果断砍掉、延后或自动化的低 ROI 事项。\n3. 提出针对性的护栏与改进机制。",
+        acceptanceCriteria: "指出核心阻塞根因并给出具体减负/改进护栏",
+        sandbox: "read-only",
+        dependsOnIndices: [],
+      },
+      {
+        title: "复盘终稿与下周期行动看板",
+        role: "行动规划师",
+        description: "整合上游盘点与诊断，生成可直接归档的 review.md 与 P0/P1/P2 行动清单",
+        prompt:
+          "请综合上游的成果盘点与卡点诊断，围绕「{{goal}}」撰写一份高质量的周期复盘与下阶段执行计划。\n\n要求：\n1. 结构包含：本周期一句话总结、核心成果表、关键反思与机制调整、下周期 P0/P1/P2 行动清单（含完成标准与时间块建议）。\n2. 将终稿保存为当前工作目录下的 `review.md`，并在回复中给出下周最优先启动的前 3 件事。",
+        acceptanceCriteria: "生成完整可归档的 review.md 与清晰的下一步行动项",
+        sandbox: "workspace-write",
+        dependsOnIndices: [0, 1],
+        injectUpstreamContext: true,
+      },
+    ],
+  },
+  {
     id: "tpl_software_dev",
     name: "软件研发与功能迭代",
     description: "只读方案设计 → 核心代码实现 → 自动化测试与构建验收",

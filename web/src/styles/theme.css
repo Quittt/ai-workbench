@@ -1,3 +1,10 @@
+/* ==========================================================================
+   AI Workbench — Studio Console v2 Stylesheet Entry
+   ========================================================================== */
+
 @import "./tokens.css";
 @import "./layout.css";
-@import "./components.css";
+@import "./controls.css";
+@import "./workspace.css";
+@import "./deliverables.css";
+@import "./overlays.css";
