@@ -1,5 +1,11 @@
 export type ExecutorType = "codex" | "claude";
 
+export type SpaceKind = "general" | "dev" | "research" | "creative" | "knowledge";
+
+export type PlanKind = "workflow" | "quick";
+
+export type ArtifactKind = "markdown" | "image" | "video" | "audio" | "code" | "file";
+
 export type ConcurrencyMode = "serial" | "parallel";
 
 export type SandboxMode = "read-only" | "workspace-write" | "danger-full-access";
@@ -15,6 +21,42 @@ export type TaskStatus =
   | "done"
   | "failed"
   | "skipped";
+
+export interface TaskArtifact {
+  id: string;
+  kind: ArtifactKind;
+  name: string;
+  relPath: string;
+  absPath: string;
+  mimeType?: string;
+  sizeBytes?: number;
+  createdAt: string;
+}
+
+export interface WorkflowTemplateTask {
+  title: string;
+  role?: string;
+  description: string;
+  prompt: string;
+  acceptanceCriteria?: string;
+  executor?: ExecutorType;
+  sandbox?: SandboxMode;
+  dependsOnIndices?: number[];
+  injectUpstreamContext?: boolean;
+}
+
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  description: string;
+  spaceKind: SpaceKind;
+  builtin?: boolean;
+  concurrencyMode: ConcurrencyMode;
+  maxConcurrency: number;
+  useWorktree?: boolean;
+  tasks: WorkflowTemplateTask[];
+  createdAt?: string;
+}
 
 export interface LogEntry {
   ts: string;
@@ -34,10 +76,17 @@ export interface Project {
   id: string;
   name: string;
   path: string;
+  kind?: SpaceKind;
+  managedDir?: boolean;
+  description?: string;
   isGitRepo: boolean;
   gitBranch?: string;
   defaultExecutor: ExecutorType;
   defaultSandbox: SandboxMode;
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
+  executorModels?: Partial<Record<ExecutorType, string>>;
+  executorEfforts?: Partial<Record<ExecutorType, string>>;
   createdAt: string;
   updatedAt: string;
 }
@@ -48,14 +97,24 @@ export interface ProjectSummary extends Project {
   awaitingReviewCount: number;
 }
 
+export interface TaskRuntimeInfo {
+  model?: string;
+  reasoningEffort?: string;
+  mcpServers?: Array<{ name: string; status: string }>;
+  skillsCount?: number;
+  skills?: string[];
+}
+
 export interface TaskItem {
   id: string;
   order: number;
   title: string;
+  role?: string;
   description: string;
   prompt: string;
   acceptanceCriteria: string;
   dependsOn: string[];
+  injectUpstreamContext?: boolean;
   executor: ExecutorType;
   sandbox: SandboxMode;
   model?: string;
@@ -77,8 +136,10 @@ export interface TaskItem {
   errorMessage?: string;
   commandsRun: string[];
   changedFiles: string[];
+  artifacts?: TaskArtifact[];
   gitStatusSummary?: string;
   usage?: UsageStats;
+  runtimeInfo?: TaskRuntimeInfo;
   reviewNotes?: string;
   logs: LogEntry[];
 }
@@ -89,6 +150,8 @@ export interface Plan {
   title: string;
   goal: string;
   workdir: string;
+  planKind?: PlanKind;
+  templateId?: string;
   status: PlanStatus;
   executionMode: ExecutionMode;
   concurrencyMode: ConcurrencyMode;
@@ -98,6 +161,8 @@ export interface Plan {
   defaultSandbox: SandboxMode;
   defaultModel?: string;
   defaultReasoningEffort?: string;
+  executorModels?: Partial<Record<ExecutorType, string>>;
+  executorEfforts?: Partial<Record<ExecutorType, string>>;
   archived?: boolean;
   createdAt: string;
   updatedAt: string;
@@ -105,11 +170,12 @@ export interface Plan {
 }
 
 export interface StoreData {
-  version: 2;
+  version: 2 | 3;
   activeProjectId: string | null;
   activePlanId: string | null;
   projects: Project[];
   plans: Plan[];
+  customTemplates?: WorkflowTemplate[];
 }
 
 export interface ExecutorBinaryInfo {
@@ -125,12 +191,67 @@ export interface ExecutorsInfo {
   claude: ExecutorBinaryInfo;
 }
 
+export interface ModelOption {
+  id: string;
+  label: string;
+  description?: string;
+  source: "local-config" | "catalog" | "alias";
+  defaultEffort?: string;
+  supportedEfforts?: string[];
+}
+
+export interface LocalMcpServerInfo {
+  name: string;
+  transport: "stdio" | "http" | "sse" | "unknown";
+  target: string;
+  scope: "user" | "project";
+  enabled: boolean;
+}
+
+export interface LocalSkillInfo {
+  name: string;
+  description?: string;
+  scope: "user" | "project" | "shared" | "system";
+  path: string;
+}
+
+export interface LocalPluginInfo {
+  name: string;
+  enabled: boolean;
+  source?: string;
+}
+
+export interface LocalExecutorConfig {
+  executor: ExecutorType;
+  configFiles: string[];
+  defaultModel: string | null;
+  defaultReasoningEffort: string | null;
+  provider?: string | null;
+  baseUrl?: string | null;
+  hasAuth: boolean;
+  models: ModelOption[];
+  supportedReasoningEfforts: string[];
+  mcpServers: LocalMcpServerInfo[];
+  skills: LocalSkillInfo[];
+  plugins: LocalPluginInfo[];
+  warnings: string[];
+  loadedAt: string;
+}
+
+export interface LocalConfigsSnapshot {
+  workdir?: string | null;
+  codex: LocalExecutorConfig;
+  claude: LocalExecutorConfig;
+}
+
 export interface PlanSummary {
   id: string;
   projectId: string;
   title: string;
   goal: string;
   workdir: string;
+  planKind?: PlanKind;
+  templateId?: string;
   status: PlanStatus;
   executionMode: ExecutionMode;
   concurrencyMode: ConcurrencyMode;
@@ -138,6 +259,10 @@ export interface PlanSummary {
   useWorktree: boolean;
   defaultExecutor: ExecutorType;
   defaultSandbox: SandboxMode;
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
+  executorModels?: Partial<Record<ExecutorType, string>>;
+  executorEfforts?: Partial<Record<ExecutorType, string>>;
   archived?: boolean;
   createdAt: string;
   updatedAt: string;

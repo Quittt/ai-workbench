@@ -1,0 +1,12 @@
+{
+  "name": "codex-orchestrator",
+  "displayName": "ai-workbench",
+  "version": "2.0.0",
+  "description": "由 Antigravity 担任任务规划与验收者、本机多实例 Codex CLI 与 Claude Code 担任执行者的协同编排插件，自动联动独立全屏 ai-workbench（http://127.0.0.1:4318）支持多实例分屏监控墙、Git Worktree 隔离与实时 Diff 审阅。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 ai-workbench 面板，并启动本地全屏 ai-workbench 工作台",
+    "帮我拆解这个项目的开发需求并写入编排工作台，用并行多实例 + Git Worktree 交给 Codex 和 Claude Code 协同完成",
+    "继续推进当前编排计划中的待办子任务，验收通过后合并 Worktree 分支"
+  ]
+}

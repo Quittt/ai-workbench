@@ -1,4 +1,4 @@
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, execFileSync, type ChildProcess } from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs from "node:fs";
 import path from "node:path";
@@ -13,6 +13,77 @@ import type {
 } from "./types.js";
 import type { WorkbenchStore } from "./store.js";
 import { ensureTaskWorktree } from "./worktree.js";
+import { collectTaskArtifacts, snapshotWorkdirFiles } from "./artifacts.js";
+import {
+  getClaudeEnabledMcpNames,
+  getClaudeWorktreeMcpConfigFiles,
+  readLocalClaudeConfig,
+  readLocalCodexConfig,
+} from "./local-config.js";
+
+const WIN_EXEC_EXTS = [".exe", ".com", ".cmd", ".bat"] as const;
+
+export interface SpawnInvocation {
+  command: string;
+  args: string[];
+  windowsVerbatimArguments?: boolean;
+}
+
+export function resolveExecutablePath(binPath: string): string | null {
+  const trimmed = binPath.trim();
+  if (!trimmed) return null;
+  if (process.platform !== "win32") {
+    return fs.existsSync(trimmed) ? trimmed : null;
+  }
+  const lower = trimmed.toLowerCase();
+  if (WIN_EXEC_EXTS.some((ext) => lower.endsWith(ext))) {
+    return fs.existsSync(trimmed) ? trimmed : null;
+  }
+  for (const ext of WIN_EXEC_EXTS) {
+    const candidate = `${trimmed}${ext}`;
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+function quoteWindowsCmdArg(arg: string): string {
+  if (arg === "") return '""';
+  let out = '"';
+  let bsCount = 0;
+  for (let i = 0; i < arg.length; i++) {
+    const ch = arg[i];
+    if (ch === "\\") {
+      bsCount++;
+    } else if (ch === '"') {
+      out += "\\".repeat(bsCount * 2 + 1) + '"';
+      bsCount = 0;
+    } else {
+      if (bsCount > 0) {
+        out += "\\".repeat(bsCount);
+        bsCount = 0;
+      }
+      out += ch;
+    }
+  }
+  if (bsCount > 0) {
+    out += "\\".repeat(bsCount * 2);
+  }
+  out += '"';
+  return out;
+}
+
+export function buildSpawnInvocation(binPath: string, args: string[]): SpawnInvocation {
+  const isCmdShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(binPath);
+  if (!isCmdShim) {
+    return { command: binPath, args };
+  }
+  const quotedParts = [quoteWindowsCmdArg(binPath), ...args.map(quoteWindowsCmdArg)];
+  return {
+    command: process.env.ComSpec || "cmd.exe",
+    args: ["/d", "/s", "/c", `"${quotedParts.join(" ")}"`],
+    windowsVerbatimArguments: true,
+  };
+}
 
 interface RunningJob {
   taskId: string;
@@ -48,9 +119,16 @@ export class ExecutorRunner extends EventEmitter {
     if (this.cachedCodex && !forceRefresh) return this.cachedCodex;
 
     const envBin = process.env.CODEX_BIN?.trim();
-    if (envBin && fs.existsSync(envBin)) {
-      this.cachedCodex = this.probeBinary(envBin, "env");
-      return this.cachedCodex;
+    if (envBin) {
+      const resolvedEnvBin = resolveExecutablePath(envBin);
+      if (resolvedEnvBin) {
+        this.cachedCodex = this.probeBinary(resolvedEnvBin, "env");
+        return this.cachedCodex;
+      }
+      if (fs.existsSync(envBin)) {
+        this.cachedCodex = this.probeBinary(envBin, "env");
+        return this.cachedCodex;
+      }
     }
 
     const pathHit = this.findInPath("codex");
@@ -102,9 +180,16 @@ export class ExecutorRunner extends EventEmitter {
     if (this.cachedClaude && !forceRefresh) return this.cachedClaude;
 
     const envBin = process.env.CLAUDE_BIN?.trim();
-    if (envBin && fs.existsSync(envBin)) {
-      this.cachedClaude = this.probeBinary(envBin, "env");
-      return this.cachedClaude;
+    if (envBin) {
+      const resolvedEnvBin = resolveExecutablePath(envBin);
+      if (resolvedEnvBin) {
+        this.cachedClaude = this.probeBinary(resolvedEnvBin, "env");
+        return this.cachedClaude;
+      }
+      if (fs.existsSync(envBin)) {
+        this.cachedClaude = this.probeBinary(envBin, "env");
+        return this.cachedClaude;
+      }
     }
 
     const pathHit = this.findInPath("claude");
@@ -168,10 +253,23 @@ export class ExecutorRunner extends EventEmitter {
       const lines = out
         .split(/\r?\n/)
         .map((s) => s.trim())
-        .filter(Boolean);
-      const exeHit = lines.find((l) => l.toLowerCase().endsWith(".exe") && fs.existsSync(l));
-      if (exeHit) return exeHit;
-      return lines.find((l) => fs.existsSync(l)) ?? null;
+        .filter((s) => Boolean(s) && fs.existsSync(s));
+
+      if (process.platform !== "win32") {
+        return lines[0] ?? null;
+      }
+
+      for (const ext of WIN_EXEC_EXTS) {
+        const hit = lines.find((l) => l.toLowerCase().endsWith(ext));
+        if (hit) return hit;
+      }
+
+      for (const line of lines) {
+        const resolved = resolveExecutablePath(line);
+        if (resolved) return resolved;
+      }
+
+      return null;
     } catch {
       return null;
     }
@@ -179,20 +277,34 @@ export class ExecutorRunner extends EventEmitter {
 
   private probeBinary(binPath: string, source: ExecutorBinaryInfo["source"]): ExecutorBinaryInfo {
     try {
-      const isCmdShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(binPath);
-      const version = isCmdShim
-        ? execFileSync("cmd.exe", ["/c", binPath, "--version"], {
-            encoding: "utf8",
-            timeout: 8000,
-            windowsHide: true,
-            stdio: ["ignore", "pipe", "pipe"],
-          }).trim()
-        : execFileSync(binPath, ["--version"], {
-            encoding: "utf8",
-            timeout: 8000,
-            windowsHide: true,
-            stdio: ["ignore", "pipe", "pipe"],
-          }).trim();
+      const invocation = buildSpawnInvocation(binPath, ["--version"]);
+      const res = spawnSync(invocation.command, invocation.args, {
+        encoding: "utf8",
+        timeout: 8000,
+        windowsHide: true,
+        windowsVerbatimArguments: invocation.windowsVerbatimArguments,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      if (res.error) {
+        return {
+          available: false,
+          path: binPath,
+          version: null,
+          source,
+          error: res.error.message,
+        };
+      }
+      if (res.status !== 0) {
+        const errText = (res.stderr || res.stdout || `exit code ${res.status ?? "null"}`).trim();
+        return {
+          available: false,
+          path: binPath,
+          version: null,
+          source,
+          error: errText,
+        };
+      }
+      const version = (res.stdout || "").trim();
       return { available: true, path: binPath, version: version || "unknown", source };
     } catch (err) {
       return {
@@ -320,15 +432,80 @@ export class ExecutorRunner extends EventEmitter {
         task.sessionId &&
         (!task.sessionExecutor || task.sessionExecutor === executor)
     );
-    const promptToSend = (options?.followUpPrompt?.trim() || task.prompt).trim();
-    if (!promptToSend) {
+    const rawPrompt = (options?.followUpPrompt?.trim() || task.prompt).trim();
+    if (!rawPrompt) {
       return { started: false, error: "任务指令（prompt）不能为空。" };
     }
 
+    // Build effective prompt with optional role framing & upstream pipeline context handoff
+    let promptToSend = rawPrompt;
+    let injectedUpstreamCount = 0;
+    if (!canResume) {
+      const prefixSections: string[] = [];
+      if (task.role?.trim()) {
+        prefixSections.push(`【当前任务角色】${task.role.trim()}`);
+      }
+      const shouldInjectUpstream =
+        task.dependsOn.length > 0 && task.injectUpstreamContext !== false;
+      if (shouldInjectUpstream) {
+        const upstreamBlocks: string[] = [];
+        for (const depId of task.dependsOn) {
+          const dep = plan.tasks.find((t) => t.id === depId);
+          if (!dep) continue;
+          const hasUsefulOutput =
+            Boolean(dep.lastMessage?.trim()) ||
+            (dep.artifacts && dep.artifacts.length > 0) ||
+            dep.changedFiles.length > 0;
+          if (!hasUsefulOutput) continue;
+
+          injectedUpstreamCount += 1;
+          const header = `### 上游任务 #${dep.order}：${dep.title}${dep.role ? `（${dep.role}）` : ""}`;
+          const parts: string[] = [header];
+          const artifactPaths =
+            dep.artifacts && dep.artifacts.length > 0
+              ? dep.artifacts.map((a) => `${a.relPath} [${a.kind}]`)
+              : dep.changedFiles;
+          if (artifactPaths.length > 0) {
+            parts.push(`产出文件：${artifactPaths.slice(0, 15).join("、")}`);
+          }
+          if (dep.lastMessage?.trim()) {
+            const msg = dep.lastMessage.trim();
+            const truncated = msg.length > 3600 ? `${msg.slice(0, 3600)}\n...(已截断)` : msg;
+            parts.push(`核心产出摘要：\n${truncated}`);
+          }
+          upstreamBlocks.push(parts.join("\n"));
+        }
+        if (upstreamBlocks.length > 0) {
+          prefixSections.push(
+            `=== 上游任务产出接力（请充分吸收并基于以下上下文开展工作） ===\n\n${upstreamBlocks.join("\n\n---\n\n")}\n\n=== 当前任务指令 ===`
+          );
+        }
+      }
+      if (prefixSections.length > 0) {
+        promptToSend = `${prefixSections.join("\n\n")}\n\n${rawPrompt}`;
+      }
+    }
+
+    const beforeFileSnapshot = snapshotWorkdirFiles(workdir);
+
+    const effectiveModel =
+      task.model?.trim() ||
+      plan.executorModels?.[executor]?.trim() ||
+      (plan.defaultExecutor === executor ? plan.defaultModel?.trim() : undefined) ||
+      undefined;
+    const effectiveEffort =
+      task.reasoningEffort?.trim() ||
+      plan.executorEfforts?.[executor]?.trim() ||
+      (plan.defaultExecutor === executor ? plan.defaultReasoningEffort?.trim() : undefined) ||
+      undefined;
+
+    const localCfg =
+      executor === "claude" ? readLocalClaudeConfig(baseWorkdir) : readLocalCodexConfig(baseWorkdir);
+
     const args =
       executor === "claude"
-        ? this.buildClaudeArgs(task, canResume)
-        : this.buildCodexArgs(task, workdir, canResume);
+        ? this.buildClaudeArgs(task, baseWorkdir, workdir, canResume, effectiveModel, effectiveEffort)
+        : this.buildCodexArgs(task, workdir, canResume, effectiveModel, effectiveEffort);
 
     const startTime = Date.now();
     task.status = "running";
@@ -340,6 +517,15 @@ export class ExecutorRunner extends EventEmitter {
     task.errorMessage = undefined;
     task.commandsRun = [];
     task.changedFiles = [];
+    task.runtimeInfo = {
+      model: effectiveModel || localCfg.defaultModel || undefined,
+      reasoningEffort: effectiveEffort || localCfg.defaultReasoningEffort || undefined,
+      mcpServers: localCfg.mcpServers
+        .filter((s) => s.enabled)
+        .map((s) => ({ name: s.name, status: "configured" })),
+      skillsCount: localCfg.skills.length,
+      skills: localCfg.skills.map((s) => s.name),
+    };
     if (!canResume) {
       task.logs = [];
       task.lastMessage = undefined;
@@ -355,12 +541,35 @@ export class ExecutorRunner extends EventEmitter {
     if (worktreeNote) {
       this.emitLog(plan.id, task, { level: "info", text: worktreeNote });
     }
+    if (injectedUpstreamCount > 0) {
+      this.emitLog(plan.id, task, {
+        level: "info",
+        text: `已自动注入 ${injectedUpstreamCount} 个上游任务的产出摘要与文件上下文`,
+      });
+    }
 
     const execLabel = executor === "claude" ? "Claude Code" : "Codex";
+    const modelLabel = effectiveModel
+      ? effectiveModel
+      : localCfg.defaultModel
+        ? `默认(${localCfg.defaultModel})`
+        : "本地默认";
+    const effortLabel = effectiveEffort
+      ? effectiveEffort
+      : localCfg.defaultReasoningEffort
+        ? `默认(${localCfg.defaultReasoningEffort})`
+        : "本地默认";
+    const enabledMcps = localCfg.mcpServers.filter((s) => s.enabled).map((s) => s.name);
     this.emitLog(plan.id, task, {
       level: "info",
-      text: `启动 ${execLabel} (${canResume ? "resume" : "run"}, sandbox=${task.sandbox}, cwd=${workdir})`,
+      text: `启动 ${execLabel} (${canResume ? "resume" : "run"}, model=${modelLabel}, effort=${effortLabel}, sandbox=${task.sandbox}, cwd=${workdir})`,
     });
+    if (enabledMcps.length > 0 || localCfg.skills.length > 0) {
+      this.emitLog(plan.id, task, {
+        level: "info",
+        text: `本地配置已加载: MCP(${enabledMcps.length}${enabledMcps.length > 0 ? `: ${enabledMcps.join(", ")}` : ""}) · Skills(${localCfg.skills.length})`,
+      });
+    }
 
     if (plan.status === "pending_confirmation" || plan.status === "approved" || plan.status === "paused") {
       plan.status = "in_progress";
@@ -371,16 +580,17 @@ export class ExecutorRunner extends EventEmitter {
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
     if (executor === "claude") {
       delete childEnv.CLAUDECODE;
+      delete childEnv.CLAUDE_CODE_SIMPLE;
+      delete childEnv.CLAUDE_CODE_SAFE_MODE;
     }
 
-    const isCmdShim = process.platform === "win32" && /\.(cmd|bat)$/i.test(binInfo.path);
-    const spawnCmd = isCmdShim ? "cmd.exe" : binInfo.path;
-    const spawnArgs = isCmdShim ? ["/c", binInfo.path, ...args] : args;
+    const invocation = buildSpawnInvocation(binInfo.path, args);
 
-    const child = spawn(spawnCmd, spawnArgs, {
+    const child = spawn(invocation.command, invocation.args, {
       cwd: workdir,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      windowsVerbatimArguments: invocation.windowsVerbatimArguments,
       env: childEnv,
     });
 
@@ -496,6 +706,24 @@ export class ExecutorRunner extends EventEmitter {
         }
       }
 
+      // Collect structured deliverables/artifacts (markdown reports, images, videos, audio, files)
+      task.artifacts = collectTaskArtifacts(
+        workdir,
+        beforeFileSnapshot,
+        task.changedFiles,
+        startTime,
+        canResume ? task.artifacts ?? [] : []
+      );
+      if (task.artifacts.length > 0) {
+        this.emitLog(plan.id, task, {
+          level: "info",
+          text: `已收录 ${task.artifacts.length} 个任务产出文件：${task.artifacts
+            .slice(0, 6)
+            .map((a) => a.name)
+            .join("、")}${task.artifacts.length > 6 ? " 等" : ""}`,
+        });
+      }
+
       if (job.stoppedByUser) {
         task.status = "failed";
         task.errorMessage = "已手动中止执行。";
@@ -531,40 +759,125 @@ export class ExecutorRunner extends EventEmitter {
     return { started: true };
   }
 
-  private buildCodexArgs(task: TaskItem, workdir: string, canResume: boolean): string[] {
+  public buildCodexArgs(
+    task: Pick<TaskItem, "sessionId" | "sandbox" | "model" | "reasoningEffort">,
+    workdir: string,
+    canResume: boolean,
+    effectiveModel?: string,
+    effectiveEffort?: string
+  ): string[] {
+    const model = effectiveModel ?? task.model;
+    const effort = effectiveEffort ?? task.reasoningEffort;
     const args: string[] = [];
     if (canResume && task.sessionId) {
-      args.push("exec", "resume", "--json", "--skip-git-repo-check");
-      if (task.model) args.push("-m", task.model);
-      if (task.reasoningEffort) args.push("-c", `model_reasoning_effort="${task.reasoningEffort}"`);
+      args.push("exec", "resume", "--json", "--trust", "--skip-git-repo-check");
+      if (model) args.push("-m", model);
+      if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
       if (task.sandbox) args.push("-c", `sandbox_mode="${task.sandbox}"`);
       args.push(task.sessionId, "-");
     } else {
-      args.push("exec", "--json", "--skip-git-repo-check", "-s", task.sandbox, "-C", workdir);
-      if (task.model) args.push("-m", task.model);
-      if (task.reasoningEffort) args.push("-c", `model_reasoning_effort="${task.reasoningEffort}"`);
+      args.push("exec", "--json", "--trust", "--skip-git-repo-check", "-s", task.sandbox, "-C", workdir);
+      if (model) args.push("-m", model);
+      if (effort) args.push("-c", `model_reasoning_effort="${effort}"`);
       args.push("-");
     }
     return args;
   }
 
-  private buildClaudeArgs(task: TaskItem, canResume: boolean): string[] {
-    const args: string[] = ["-p", "--verbose", "--output-format", "stream-json"];
+  public buildClaudeArgs(
+    task: Pick<TaskItem, "sessionId" | "sandbox" | "model" | "reasoningEffort">,
+    baseWorkdir: string,
+    effectiveWorkdir: string,
+    canResume: boolean,
+    effectiveModel?: string,
+    effectiveEffort?: string
+  ): string[] {
+    const model = effectiveModel ?? task.model;
+    const effort = effectiveEffort ?? task.reasoningEffort;
+    const args: string[] = [
+      "-p",
+      "--verbose",
+      "--output-format",
+      "stream-json",
+      "--setting-sources",
+      "user,project,local",
+    ];
     if (canResume && task.sessionId) args.push("--resume", task.sessionId);
-    if (task.model) args.push("--model", task.model);
-    if (task.reasoningEffort) args.push("--effort", task.reasoningEffort);
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
+
+    // Ensure project-scoped MCP configs remain available when running inside a Git worktree
+    const extraMcpConfigs = getClaudeWorktreeMcpConfigFiles(
+      baseWorkdir,
+      effectiveWorkdir,
+      this.store.dataDir
+    );
+    if (extraMcpConfigs.length > 0) {
+      args.push("--mcp-config", ...extraMcpConfigs);
+    }
+
+    const mcpPatterns = [
+      "mcp__*",
+      ...getClaudeEnabledMcpNames(baseWorkdir).map((name) => `mcp__${name}__*`),
+    ];
+
     if (task.sandbox === "read-only") {
-      args.push("--permission-mode", "plan", "--permission-prompts", "none");
+      const readOnlyTools = Array.from(
+        new Set([
+          "Read",
+          "Glob",
+          "Grep",
+          "Skill",
+          "ToolSearch",
+          "ListMcpResourcesTool",
+          "ReadMcpResourceTool",
+          "ReadMcpResourceDirTool",
+          "WebFetch",
+          "WebSearch",
+          ...mcpPatterns,
+        ])
+      );
+      args.push(
+        "--permission-mode",
+        "plan",
+        "--permission-prompts",
+        "none",
+        "--allowedTools",
+        readOnlyTools.join(",")
+      );
     } else if (task.sandbox === "danger-full-access") {
-      args.push("--permission-mode", "bypassPermissions");
+      args.push("--permission-mode", "bypassPermissions", "--allow-dangerously-skip-permissions");
     } else {
+      const workspaceTools = Array.from(
+        new Set([
+          "Read",
+          "Edit",
+          "Write",
+          "MultiEdit",
+          "NotebookEdit",
+          "Glob",
+          "Grep",
+          "Bash",
+          "PowerShell",
+          "Skill",
+          "Task",
+          "Agent",
+          "WebFetch",
+          "WebSearch",
+          "ToolSearch",
+          "ListMcpResourcesTool",
+          "ReadMcpResourceTool",
+          "ReadMcpResourceDirTool",
+          ...mcpPatterns,
+        ])
+      );
       args.push(
         "--permission-mode",
         "acceptEdits",
         "--permission-prompts",
         "none",
         "--allowedTools",
-        "Read,Edit,Write,MultiEdit,NotebookEdit,Glob,Grep,Bash,PowerShell"
+        workspaceTools.join(",")
       );
     }
     return args;
@@ -735,6 +1048,35 @@ export class ExecutorRunner extends EventEmitter {
         }
         return;
       }
+      if (itemType === "mcp_tool_call") {
+        const server = typeof item.server === "string" ? item.server : "mcp";
+        const tool = typeof item.tool === "string" ? item.tool : "tool";
+        if (type === "item.started") {
+          const argSnippet = item.arguments ? JSON.stringify(item.arguments).slice(0, 220) : "";
+          this.emitLog(planId, task, {
+            level: "event",
+            text: `[MCP:${server}/${tool}] ${argSnippet}`,
+          });
+        } else if (type === "item.completed") {
+          const err = item.error && typeof item.error === "object"
+            ? String((item.error as Record<string, unknown>).message ?? JSON.stringify(item.error))
+            : typeof item.error === "string"
+              ? item.error
+              : "";
+          if (err) {
+            this.emitLog(planId, task, {
+              level: "error",
+              text: `[MCP 错误:${server}/${tool}] ${err.slice(0, 300)}`,
+            });
+          } else {
+            this.emitLog(planId, task, {
+              level: "event",
+              text: `[MCP 完成:${server}/${tool}]`,
+            });
+          }
+        }
+        return;
+      }
     }
   }
 
@@ -756,9 +1098,34 @@ export class ExecutorRunner extends EventEmitter {
     if (type === "system" && evt.subtype === "init") {
       const model = typeof evt.model === "string" ? evt.model : "";
       const sid = typeof evt.session_id === "string" ? evt.session_id : "";
+      const mcpServers = Array.isArray(evt.mcp_servers)
+        ? evt.mcp_servers
+            .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+            .map((m) => ({
+              name: typeof m.name === "string" ? m.name : "mcp",
+              status: typeof m.status === "string" ? m.status : "unknown",
+            }))
+        : [];
+      const skills = Array.isArray(evt.skills)
+        ? evt.skills.filter((s): s is string => typeof s === "string")
+        : [];
+
+      task.runtimeInfo = {
+        ...task.runtimeInfo,
+        model: model || task.runtimeInfo?.model,
+        mcpServers,
+        skillsCount: skills.length,
+        skills,
+      };
+
+      const mcpSummary =
+        mcpServers.length > 0
+          ? ` | MCP: ${mcpServers.map((m) => `${m.name}(${m.status})`).join(", ")}`
+          : "";
+      const skillsSummary = skills.length > 0 ? ` | Skills: ${skills.length}` : "";
       this.emitLog(planId, task, {
         level: "info",
-        text: `Claude Code 会话就绪${model ? ` (model=${model})` : ""}${sid ? ` | Session ID: ${sid}` : ""}`,
+        text: `Claude Code 会话就绪${model ? ` (model=${model})` : ""}${mcpSummary}${skillsSummary}${sid ? ` | Session ID: ${sid}` : ""}`,
       });
       return;
     }
@@ -809,6 +1176,25 @@ export class ExecutorRunner extends EventEmitter {
             this.emitLog(planId, task, {
               level: "file",
               text: `[${toolName.toLowerCase()}] ${fp || JSON.stringify(input).slice(0, 200)}`,
+            });
+          } else if (toolName === "Skill") {
+            const skillName =
+              typeof input.skill === "string"
+                ? input.skill
+                : typeof input.name === "string"
+                  ? input.name
+                  : JSON.stringify(input).slice(0, 120);
+            this.emitLog(planId, task, {
+              level: "info",
+              text: `[Skill] ${skillName}`,
+            });
+          } else if (toolName.startsWith("mcp__")) {
+            const parts = toolName.slice("mcp__".length).split("__");
+            const server = parts[0] || "mcp";
+            const action = parts.slice(1).join("__") || toolName;
+            this.emitLog(planId, task, {
+              level: "event",
+              text: `[MCP:${server}/${action}] ${JSON.stringify(input).slice(0, 220)}`,
             });
           } else {
             this.emitLog(planId, task, {

@@ -7,7 +7,10 @@ import { WorkbenchStore } from "./store.js";
 import { ExecutorRunner } from "./runner.js";
 import { cleanupTaskWorktree, getGitRepoRoot, getTaskDiff, mergeTaskWorktree } from "./worktree.js";
 import { draftPlanWithLocalCli } from "./planner-draft.js";
-import type { TaskItem } from "./types.js";
+import { readLocalConfigs } from "./local-config.js";
+import { collectTaskArtifacts, getFileMimeType, resolveSafeFilePath } from "./artifacts.js";
+import { instantiateTemplateTasks, SPACE_KIND_META } from "./templates.js";
+import type { SpaceKind, TaskItem } from "./types.js";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -62,23 +65,91 @@ runner.on("task_finished", (evt) => {
   broadcast("task_finished", evt);
 });
 
-function buildSnapshot(planId?: string | null, projectId?: string | null) {
-  const activePlan = store.getPlan(planId);
-  const resolvedProjectId = projectId ?? activePlan?.projectId ?? store.getData().activeProjectId;
+interface SnapshotQuery {
+  planId?: string | null;
+  projectId?: string | null;
+  workdir?: string | null;
+  ensureProject?: boolean;
+}
+
+function buildSnapshot(
+  planIdOrQuery?: string | null | SnapshotQuery,
+  projectIdArg?: string | null
+) {
+  const q: SnapshotQuery =
+    planIdOrQuery && typeof planIdOrQuery === "object"
+      ? planIdOrQuery
+      : { planId: planIdOrQuery, projectId: projectIdArg };
+
+  const planId = q.planId?.trim() || null;
+  const rawProjectId = q.projectId?.trim() || null;
+  const rawWorkdir = q.workdir?.trim() || null;
+
+  let activePlan = planId ? store.getPlanExact(planId) : null;
+  let resolvedProjectId: string | null = activePlan?.projectId ?? null;
+
+  if (!activePlan && rawWorkdir) {
+    let proj = store.findProjectByWorkdir(rawWorkdir);
+    if (!proj && q.ensureProject && fs.existsSync(rawWorkdir)) {
+      proj = store.ensureProjectForWorkdir(rawWorkdir, { setActive: false, persist: true });
+    }
+    if (proj) {
+      resolvedProjectId = proj.id;
+      const projPlans = store.getPlansByProject(proj.id);
+      const preferred =
+        projPlans.find((p) => p.id === store.getData().activePlanId) ?? projPlans[0] ?? null;
+      activePlan = preferred;
+    } else {
+      resolvedProjectId = null;
+      activePlan = null;
+    }
+  } else if (!activePlan && rawProjectId) {
+    const proj = store.getData().projects.find((p) => p.id === rawProjectId) ?? null;
+    if (proj) {
+      resolvedProjectId = proj.id;
+      const projPlans = store.getPlansByProject(proj.id);
+      activePlan =
+        projPlans.find((p) => p.id === store.getData().activePlanId) ?? projPlans[0] ?? null;
+    }
+  } else if (!activePlan) {
+    resolvedProjectId = store.getData().activeProjectId;
+    if (resolvedProjectId) {
+      const projPlans = store.getPlansByProject(resolvedProjectId);
+      activePlan =
+        projPlans.find((p) => p.id === store.getData().activePlanId) ?? projPlans[0] ?? null;
+    } else {
+      activePlan = store.getPlan();
+      resolvedProjectId = activePlan?.projectId ?? null;
+    }
+  }
+
+  const projects = store.getProjectsSummary();
+  const activeProject = projects.find((p) => p.id === resolvedProjectId) ?? null;
+  const resolvedWorkdir =
+    activePlan?.workdir ??
+    activeProject?.path ??
+    (rawWorkdir ? path.resolve(rawWorkdir) : null);
   const executors = runner.discoverExecutors();
   const runningTaskIds = runner.getRunningTaskIds();
-  const isGitRepo = activePlan ? Boolean(getGitRepoRoot(activePlan.workdir)) : false;
+  const isGitRepo =
+    resolvedWorkdir && fs.existsSync(resolvedWorkdir) ? Boolean(getGitRepoRoot(resolvedWorkdir)) : false;
+  const localConfigs = readLocalConfigs(resolvedWorkdir);
 
   return {
     workbenchUrl,
     dataDir,
-    projects: store.getProjectsSummary(),
+    projects,
     plans: store.getPlansSummary(),
+    templates: store.getTemplates(),
+    spaceKinds: SPACE_KIND_META,
     activeProjectId: resolvedProjectId,
+    activeProject,
     activePlanId: activePlan?.id ?? null,
     activePlan: store.serializePlanForBoard(activePlan, 150),
     activePlanIsGitRepo: isGitRepo,
+    scopedWorkdir: rawWorkdir ? path.resolve(rawWorkdir) : null,
     executors,
+    localConfigs,
     codexInfo: executors.codex,
     runningTaskIds,
     globalActiveTasks: runner.getGlobalActiveTasks(),
@@ -172,10 +243,11 @@ const httpServer = http.createServer(async (req, res) => {
       return sendJson(res, 200, {
         ok: true,
         service: "ai-workbench-daemon",
-        version: "1.0.0",
+        version: "2.1.0",
         pid: process.pid,
         port,
         dataDir,
+        scriptPath: __filename,
         workbenchUrl,
         runningCount: runner.getRunningTaskIds().length,
       });
@@ -206,29 +278,64 @@ const httpServer = http.createServer(async (req, res) => {
       return;
     }
 
-    // State snapshot
+    // State snapshot (non-mutating view query by planId / projectId / workdir)
     if (method === "GET" && pathname === "/api/state") {
       const planId = reqUrl.searchParams.get("planId");
       const projectId = reqUrl.searchParams.get("projectId");
-      return sendJson(res, 200, buildSnapshot(planId, projectId));
+      const workdir = reqUrl.searchParams.get("workdir");
+      const ensureProject =
+        reqUrl.searchParams.get("ensureProject") === "1" ||
+        reqUrl.searchParams.get("ensureProject") === "true";
+      return sendJson(res, 200, buildSnapshot({ planId, projectId, workdir, ensureProject }));
     }
 
     // Probe executors
     if (method === "POST" && pathname === "/api/executors/probe") {
       const executors = runner.discoverExecutors(true);
+      const activePlan = store.getPlan();
+      const localConfigs = readLocalConfigs(activePlan?.workdir ?? null);
       broadcast("state_changed", { ts: new Date().toISOString() });
-      return sendJson(res, 200, { executors, codexInfo: executors.codex });
+      return sendJson(res, 200, { executors, localConfigs, codexInfo: executors.codex });
     }
 
-    // Projects CRUD
+    // Local Claude Code & Codex configs (models, reasoning efforts, MCP servers, skills, plugins)
+    if (method === "GET" && pathname === "/api/local-configs") {
+      const workdir = reqUrl.searchParams.get("workdir") || store.getPlan()?.workdir || null;
+      const localConfigs = readLocalConfigs(workdir);
+      return sendJson(res, 200, { localConfigs });
+    }
+
+    if (method === "POST" && pathname === "/api/local-configs/refresh") {
+      const body = await readJsonBody(req);
+      const workdir =
+        typeof body.workdir === "string" && body.workdir.trim()
+          ? body.workdir.trim()
+          : store.getPlan()?.workdir || null;
+      const executors = runner.discoverExecutors(true);
+      const localConfigs = readLocalConfigs(workdir);
+      broadcast("state_changed", { ts: new Date().toISOString() });
+      return sendJson(res, 200, { executors, localConfigs });
+    }
+
+    // Projects / Spaces CRUD
     if (method === "POST" && pathname === "/api/projects") {
       const body = await readJsonBody(req);
+      const managedDir = Boolean(body.managedDir);
       const dir = String(body.path || "").trim();
-      if (!dir) return sendJson(res, 400, { error: "请提供项目目录路径" });
-      if (!fs.existsSync(dir)) return sendJson(res, 400, { error: `目录不存在：${dir}` });
+      const validKinds: SpaceKind[] = ["general", "dev", "research", "creative", "knowledge"];
+      const kind = validKinds.includes(body.kind as SpaceKind) ? (body.kind as SpaceKind) : undefined;
+      if (!managedDir && !dir && !body.name) {
+        return sendJson(res, 400, { error: "请提供空间名称或本地目录路径" });
+      }
+      if (!managedDir && dir && !fs.existsSync(dir)) {
+        return sendJson(res, 400, { error: `目录不存在：${dir}` });
+      }
       const project = store.createProject({
         name: typeof body.name === "string" ? body.name : undefined,
-        path: dir,
+        path: managedDir ? undefined : dir || undefined,
+        kind,
+        managedDir: managedDir || !dir,
+        description: typeof body.description === "string" ? body.description : undefined,
         defaultExecutor: body.defaultExecutor === "claude" ? "claude" : "codex",
         defaultSandbox:
           body.defaultSandbox === "read-only" || body.defaultSandbox === "danger-full-access"
@@ -245,35 +352,292 @@ const httpServer = http.createServer(async (req, res) => {
       return sendJson(res, 200, buildSnapshot(undefined, projectId));
     }
 
-    const delProjMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
-    if (method === "DELETE" && delProjMatch) {
-      const projectId = decodeURIComponent(delProjMatch[1]);
-      for (const pl of store.getData().plans.filter((p) => p.projectId === projectId)) {
-        runner.stopAllInPlan(pl.id);
-        for (const t of pl.tasks) {
-          if (t.worktreePath) cleanupTaskWorktree(pl.workdir, t, false);
-        }
+    const projItemMatch = pathname.match(/^\/api\/projects\/([^/]+)$/);
+    if (projItemMatch) {
+      const projectId = decodeURIComponent(projItemMatch[1]);
+      if (method === "PATCH") {
+        const body = await readJsonBody(req);
+        const validKinds: SpaceKind[] = ["general", "dev", "research", "creative", "knowledge"];
+        const updated = store.updateProject(projectId, {
+          name: typeof body.name === "string" ? body.name : undefined,
+          kind: validKinds.includes(body.kind as SpaceKind) ? (body.kind as SpaceKind) : undefined,
+          description: typeof body.description === "string" ? body.description : undefined,
+          defaultExecutor:
+            body.defaultExecutor === "claude" || body.defaultExecutor === "codex"
+              ? body.defaultExecutor
+              : undefined,
+          defaultSandbox:
+            body.defaultSandbox === "read-only" ||
+            body.defaultSandbox === "workspace-write" ||
+            body.defaultSandbox === "danger-full-access"
+              ? body.defaultSandbox
+              : undefined,
+        });
+        if (!updated) return sendJson(res, 404, { error: "工作空间不存在" });
+        return sendJson(res, 200, { project: updated, snapshot: buildSnapshot(undefined, updated.id) });
       }
-      store.deleteProject(projectId);
-      return sendJson(res, 200, buildSnapshot());
+      if (method === "DELETE") {
+        for (const pl of store.getData().plans.filter((p) => p.projectId === projectId)) {
+          runner.stopAllInPlan(pl.id);
+          for (const t of pl.tasks) {
+            if (t.worktreePath) cleanupTaskWorktree(pl.workdir, t, false);
+          }
+        }
+        store.deleteProject(projectId);
+        return sendJson(res, 200, buildSnapshot());
+      }
     }
 
-    // Draft plan via local read-only CLI
+    // Quick Instant Task (1-click task inside a space, no multi-step plan boilerplate)
+    if (method === "POST" && pathname === "/api/quick-tasks") {
+      const body = await readJsonBody(req);
+      const prompt = String(body.prompt || "").trim();
+      if (!prompt) return sendJson(res, 400, { error: "请输入任务内容或指令" });
+      const created = store.addQuickTask({
+        projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+        title: typeof body.title === "string" ? body.title : undefined,
+        role: typeof body.role === "string" ? body.role : undefined,
+        prompt,
+        executor: body.executor === "claude" ? "claude" : body.executor === "codex" ? "codex" : undefined,
+        sandbox:
+          body.sandbox === "read-only" ||
+          body.sandbox === "workspace-write" ||
+          body.sandbox === "danger-full-access"
+            ? body.sandbox
+            : undefined,
+        model: typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined,
+        reasoningEffort:
+          typeof body.reasoningEffort === "string" && body.reasoningEffort.trim()
+            ? body.reasoningEffort.trim()
+            : undefined,
+      });
+
+      let started = false;
+      let startError: string | undefined;
+      if (body.autoRun !== false) {
+        const runRes = runner.startTask(created.plan, created.task, { allowParallel: true });
+        started = runRes.started;
+        startError = runRes.error;
+      }
+
+      return sendJson(res, 200, {
+        project: created.project,
+        plan: created.plan,
+        task: created.task,
+        createdTaskId: created.task.id,
+        started,
+        startError,
+        snapshot: buildSnapshot(created.plan.id),
+      });
+    }
+
+    // Templates CRUD
+    if (method === "GET" && pathname === "/api/templates") {
+      return sendJson(res, 200, { templates: store.getTemplates() });
+    }
+
+    if (method === "POST" && pathname === "/api/templates") {
+      const body = await readJsonBody(req);
+      const name = String(body.name || "").trim();
+      const tasks = Array.isArray(body.tasks) ? body.tasks : [];
+      if (!name || tasks.length === 0) {
+        return sendJson(res, 400, { error: "模板名称和至少一个步骤任务必填" });
+      }
+      const validKinds: SpaceKind[] = ["general", "dev", "research", "creative", "knowledge"];
+      const spaceKind = validKinds.includes(body.spaceKind as SpaceKind)
+        ? (body.spaceKind as SpaceKind)
+        : "general";
+      const tpl = store.saveCustomTemplate({
+        name,
+        description: String(body.description || "").trim(),
+        spaceKind,
+        concurrencyMode: body.concurrencyMode === "parallel" ? "parallel" : "serial",
+        maxConcurrency: Math.min(Math.max(Number(body.maxConcurrency) || 3, 1), 6),
+        useWorktree: Boolean(body.useWorktree),
+        tasks: tasks as Parameters<typeof store.saveCustomTemplate>[0]["tasks"],
+      });
+      return sendJson(res, 200, { template: tpl, snapshot: buildSnapshot() });
+    }
+
+    const delTplMatch = pathname.match(/^\/api\/templates\/([^/]+)$/);
+    if (method === "DELETE" && delTplMatch) {
+      const tplId = decodeURIComponent(delTplMatch[1]);
+      const ok = store.deleteCustomTemplate(tplId);
+      if (!ok) return sendJson(res, 404, { error: "自定义模板不存在或为内置模板不可删除" });
+      return sendJson(res, 200, { ok: true, snapshot: buildSnapshot() });
+    }
+
+    // Create plan from template
+    if (method === "POST" && pathname === "/api/plans/from-template") {
+      const body = await readJsonBody(req);
+      const templateId = String(body.templateId || "").trim();
+      const tpl = store.getTemplateById(templateId);
+      if (!tpl) return sendJson(res, 404, { error: "模板不存在" });
+      const goal = String(body.goal || "").trim() || tpl.name;
+      const defaultExecutor = body.defaultExecutor === "claude" ? "claude" : "codex";
+      const defaultSandbox =
+        body.defaultSandbox === "read-only" || body.defaultSandbox === "danger-full-access"
+          ? body.defaultSandbox
+          : "workspace-write";
+      const tasks = Array.isArray(body.tasks) && body.tasks.length > 0
+        ? (body.tasks as Parameters<typeof store.createPlan>[0]["tasks"])
+        : instantiateTemplateTasks(tpl, goal, { executor: defaultExecutor, sandbox: defaultSandbox });
+      const plan = store.createPlan({
+        projectId: typeof body.projectId === "string" ? body.projectId : undefined,
+        workdir: typeof body.workdir === "string" && body.workdir.trim() ? body.workdir.trim() : undefined,
+        title: String(body.title || "").trim() || `${tpl.name} · ${goal.slice(0, 18)}`,
+        goal,
+        planKind: "workflow",
+        templateId: tpl.id,
+        concurrencyMode:
+          body.concurrencyMode === "parallel" || body.concurrencyMode === "serial"
+            ? body.concurrencyMode
+            : tpl.concurrencyMode,
+        maxConcurrency: Number(body.maxConcurrency) || tpl.maxConcurrency,
+        useWorktree: typeof body.useWorktree === "boolean" ? body.useWorktree : Boolean(tpl.useWorktree),
+        defaultExecutor,
+        defaultSandbox,
+        defaultModel: typeof body.defaultModel === "string" ? body.defaultModel : undefined,
+        defaultReasoningEffort:
+          typeof body.defaultReasoningEffort === "string" ? body.defaultReasoningEffort : undefined,
+        executorModels:
+          body.executorModels && typeof body.executorModels === "object"
+            ? (body.executorModels as Record<string, string>)
+            : undefined,
+        executorEfforts:
+          body.executorEfforts && typeof body.executorEfforts === "object"
+            ? (body.executorEfforts as Record<string, string>)
+            : undefined,
+        tasks,
+      });
+      return sendJson(res, 200, { plan, snapshot: buildSnapshot(plan.id) });
+    }
+
+    // Safe local file streaming (for Deliverables: images, videos, audio, downloads)
+    if (method === "GET" && (pathname === "/api/files/raw" || pathname === "/api/files/text")) {
+      const taskIdParam = reqUrl.searchParams.get("taskId");
+      const planIdParam = reqUrl.searchParams.get("planId");
+      const projectIdParam = reqUrl.searchParams.get("projectId");
+      const relPathParam = reqUrl.searchParams.get("relPath") || reqUrl.searchParams.get("path") || "";
+      if (!relPathParam) return sendJson(res, 400, { error: "缺少文件路径参数" });
+
+      let baseDir: string | null = null;
+      if (taskIdParam) {
+        const found = store.findTask(taskIdParam, planIdParam);
+        if (!found) return sendJson(res, 404, { error: "任务不存在" });
+        baseDir =
+          found.task.worktreePath && fs.existsSync(found.task.worktreePath)
+            ? found.task.worktreePath
+            : found.task.effectiveCwd && fs.existsSync(found.task.effectiveCwd)
+              ? found.task.effectiveCwd
+              : found.task.cwd && fs.existsSync(found.task.cwd)
+                ? found.task.cwd
+                : found.plan.workdir;
+      } else if (planIdParam) {
+        const plan = store.getPlanExact(planIdParam);
+        if (!plan) return sendJson(res, 404, { error: "计划不存在" });
+        baseDir = plan.workdir;
+      } else if (projectIdParam) {
+        const proj = store.getData().projects.find((p) => p.id === projectIdParam);
+        if (!proj) return sendJson(res, 404, { error: "空间不存在" });
+        baseDir = proj.path;
+      } else {
+        return sendJson(res, 400, { error: "缺少 taskId / planId / projectId 归属上下文" });
+      }
+
+      const absPath = resolveSafeFilePath(baseDir, relPathParam);
+      if (!absPath) return sendJson(res, 404, { error: "文件不存在或超出空间目录边界" });
+
+      const stat = fs.statSync(absPath);
+      if (pathname === "/api/files/text") {
+        const maxBytes = 256 * 1024;
+        const truncated = stat.size > maxBytes;
+        const fd = fs.openSync(absPath, "r");
+        try {
+          const buf = Buffer.alloc(Math.min(stat.size, maxBytes));
+          fs.readSync(fd, buf, 0, buf.length, 0);
+          return sendJson(res, 200, {
+            name: path.basename(absPath),
+            relPath: path.relative(path.resolve(baseDir), absPath).replace(/\\/g, "/"),
+            sizeBytes: stat.size,
+            truncated,
+            content: buf.toString("utf8"),
+          });
+        } finally {
+          fs.closeSync(fd);
+        }
+      }
+
+      const mime = getFileMimeType(absPath);
+      const download = reqUrl.searchParams.get("download") === "1";
+      const fileName = encodeURIComponent(path.basename(absPath));
+      const baseHeaders: Record<string, string | number> = {
+        "Content-Type": mime,
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "no-store",
+        "Access-Control-Allow-Origin": "*",
+      };
+      if (download) {
+        baseHeaders["Content-Disposition"] = `attachment; filename*=UTF-8''${fileName}`;
+      }
+
+      const rangeHeader = req.headers.range;
+      if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+        const [startStr, endStr] = rangeHeader.replace(/^bytes=/, "").split("-");
+        const start = startStr ? Number(startStr) : 0;
+        const end = endStr ? Math.min(Number(endStr), stat.size - 1) : stat.size - 1;
+        if (start >= stat.size || start > end) {
+          res.writeHead(416, { "Content-Range": `bytes */${stat.size}` });
+          res.end();
+          return;
+        }
+        res.writeHead(206, {
+          ...baseHeaders,
+          "Content-Range": `bytes ${start}-${end}/${stat.size}`,
+          "Content-Length": end - start + 1,
+        });
+        fs.createReadStream(absPath, { start, end }).pipe(res);
+        return;
+      }
+
+      res.writeHead(200, {
+        ...baseHeaders,
+        "Content-Length": stat.size,
+      });
+      fs.createReadStream(absPath).pipe(res);
+      return;
+    }
+
+    // Draft plan via local read-only CLI (scenario-aware)
     if (method === "POST" && pathname === "/api/plans/draft") {
       const body = await readJsonBody(req);
-      const workdir = String(body.workdir || "").trim();
+      const project =
+        typeof body.projectId === "string"
+          ? store.getData().projects.find((p) => p.id === body.projectId)
+          : undefined;
+      const workdir = String(body.workdir || project?.path || "").trim();
       const goal = String(body.goal || "").trim();
       const executor = body.executor === "claude" ? "claude" : "codex";
-      if (!workdir || !goal) return sendJson(res, 400, { error: "workdir 和 goal 必填" });
+      const validKinds: SpaceKind[] = ["general", "dev", "research", "creative", "knowledge"];
+      const spaceKind: SpaceKind = validKinds.includes(body.spaceKind as SpaceKind)
+        ? (body.spaceKind as SpaceKind)
+        : project?.kind ?? "general";
+      if (!workdir || !goal) return sendJson(res, 400, { error: "工作空间目录和目标描述必填" });
       const draft = await draftPlanWithLocalCli(runner, {
         workdir,
         goal,
+        spaceKind,
         executor,
         defaultExecutor: body.defaultExecutor === "claude" ? "claude" : body.defaultExecutor === "codex" ? "codex" : executor,
         defaultSandbox:
           body.defaultSandbox === "read-only" || body.defaultSandbox === "danger-full-access"
             ? body.defaultSandbox
             : "workspace-write",
+        model: typeof body.model === "string" && body.model.trim() ? body.model.trim() : undefined,
+        reasoningEffort:
+          typeof body.reasoningEffort === "string" && body.reasoningEffort.trim()
+            ? body.reasoningEffort.trim()
+            : undefined,
       });
       return sendJson(res, 200, { draft });
     }
@@ -281,8 +645,8 @@ const httpServer = http.createServer(async (req, res) => {
     // Create plan
     if (method === "POST" && pathname === "/api/plans") {
       const body = await readJsonBody(req);
-      if (!body.title || !body.workdir) {
-        return sendJson(res, 400, { error: "title 和 workdir 必填" });
+      if (!body.title) {
+        return sendJson(res, 400, { error: "计划标题必填" });
       }
       const plan = store.createPlan(body as Parameters<typeof store.createPlan>[0]);
       return sendJson(res, 200, { plan, snapshot: buildSnapshot(plan.id) });
@@ -439,6 +803,32 @@ const httpServer = http.createServer(async (req, res) => {
         if (!found) return sendJson(res, 404, { error: "任务不存在" });
         const diff = getTaskDiff(found.plan.workdir, found.task);
         return sendJson(res, 200, diff);
+      }
+
+      if (method === "POST" && action === "scan-artifacts") {
+        const found = store.findTask(taskId, planIdParam);
+        if (!found) return sendJson(res, 404, { error: "任务不存在" });
+        const targetDir =
+          found.task.worktreePath && fs.existsSync(found.task.worktreePath)
+            ? found.task.worktreePath
+            : found.task.effectiveCwd && fs.existsSync(found.task.effectiveCwd)
+              ? found.task.effectiveCwd
+              : found.task.cwd && fs.existsSync(found.task.cwd)
+                ? found.task.cwd
+                : found.plan.workdir;
+        const startMs = found.task.startedAt ? Date.parse(found.task.startedAt) : Date.now() - 3600_000;
+        found.task.artifacts = collectTaskArtifacts(
+          targetDir,
+          null,
+          found.task.changedFiles,
+          startMs,
+          found.task.artifacts ?? []
+        );
+        store.save();
+        return sendJson(res, 200, {
+          artifacts: found.task.artifacts,
+          snapshot: buildSnapshot(found.plan.id),
+        });
       }
 
       if (method === "PATCH" && !action) {

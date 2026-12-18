@@ -9,16 +9,20 @@ import type {
   ExecutorUsageTotals,
   LogEntry,
   Plan,
+  PlanKind,
   PlanStatus,
   PlanSummary,
   Project,
   ProjectSummary,
   SandboxMode,
+  SpaceKind,
   StoreData,
   TaskItem,
   TaskStatus,
+  WorkflowTemplate,
 } from "./types.js";
 import { getGitBranch, getGitRepoRoot } from "./worktree.js";
+import { BUILTIN_TEMPLATES } from "./templates.js";
 
 const MAX_LOGS_PER_TASK = 600;
 
@@ -80,6 +84,9 @@ export class WorkbenchStore {
           const projects: Project[] = Array.isArray(parsed.projects) ? parsed.projects : [];
           const projByPath = new Map<string, Project>();
           for (const proj of projects) {
+            if (!proj.kind) {
+              proj.kind = proj.isGitRepo ? "dev" : "general";
+            }
             projByPath.set(normalizePathKey(proj.path), proj);
           }
 
@@ -88,6 +95,7 @@ export class WorkbenchStore {
             if (!plan.concurrencyMode) plan.concurrencyMode = "serial";
             if (!plan.maxConcurrency || plan.maxConcurrency < 1) plan.maxConcurrency = 3;
             if (typeof plan.useWorktree !== "boolean") plan.useWorktree = false;
+            if (!plan.planKind) plan.planKind = "workflow";
 
             // Ensure every plan belongs to a Project (auto-migrate v1 state.json)
             if (!plan.projectId || !projects.some((p) => p.id === plan.projectId)) {
@@ -100,6 +108,8 @@ export class WorkbenchStore {
                   id: makeId("proj"),
                   name: path.basename(resolved) || resolved,
                   path: resolved,
+                  kind: isGit ? "dev" : "general",
+                  managedDir: false,
                   isGitRepo: isGit,
                   gitBranch: isGit ? getGitBranch(resolved) : undefined,
                   defaultExecutor: plan.defaultExecutor,
@@ -115,6 +125,9 @@ export class WorkbenchStore {
 
             for (const task of plan.tasks ?? []) {
               if (!task.executor) task.executor = plan.defaultExecutor;
+              if (task.injectUpstreamContext === undefined && (task.dependsOn?.length ?? 0) > 0) {
+                task.injectUpstreamContext = true;
+              }
             }
           }
 
@@ -123,11 +136,12 @@ export class WorkbenchStore {
           const activeProjectId = parsed.activeProjectId ?? activePlan?.projectId ?? projects[0]?.id ?? null;
 
           return {
-            version: 2,
+            version: 3,
             activeProjectId,
             activePlanId,
             projects,
             plans: parsed.plans,
+            customTemplates: Array.isArray(parsed.customTemplates) ? parsed.customTemplates : [],
           };
         }
       }
@@ -135,11 +149,12 @@ export class WorkbenchStore {
       console.error("[ai-workbench] Failed to load state.json:", err);
     }
     return {
-      version: 2,
+      version: 3,
       activeProjectId: null,
       activePlanId: null,
       projects: [],
       plans: [],
+      customTemplates: [],
     };
   }
 
@@ -187,9 +202,28 @@ export class WorkbenchStore {
   // Projects
   // =====================
 
+  public findProjectByWorkdir(workdir: string): Project | null {
+    const trimmed = workdir.trim();
+    if (!trimmed) return null;
+    const resolved = path.resolve(trimmed);
+    const key = normalizePathKey(resolved);
+    const exact = this.data.projects.find((p) => normalizePathKey(p.path) === key);
+    if (exact) return exact;
+    return null;
+  }
+
   public ensureProjectForWorkdir(
     workdir: string,
-    opts?: { name?: string; defaultExecutor?: ExecutorType; defaultSandbox?: SandboxMode }
+    opts?: {
+      name?: string;
+      kind?: SpaceKind;
+      managedDir?: boolean;
+      description?: string;
+      defaultExecutor?: ExecutorType;
+      defaultSandbox?: SandboxMode;
+      setActive?: boolean;
+      persist?: boolean;
+    }
   ): Project {
     const resolved = path.resolve(workdir);
     const key = normalizePathKey(resolved);
@@ -201,14 +235,21 @@ export class WorkbenchStore {
     if (existing) {
       existing.isGitRepo = isGit;
       existing.gitBranch = branch;
+      if (opts?.kind) existing.kind = opts.kind;
+      if (opts?.description !== undefined) existing.description = opts.description;
       existing.updatedAt = now;
+      if (opts?.setActive) this.data.activeProjectId = existing.id;
       return existing;
     }
 
+    const inferredKind: SpaceKind = opts?.kind ?? (isGit ? "dev" : "general");
     const project: Project = {
       id: makeId("proj"),
       name: opts?.name?.trim() || path.basename(resolved) || resolved,
       path: resolved,
+      kind: inferredKind,
+      managedDir: Boolean(opts?.managedDir),
+      description: opts?.description?.trim() || undefined,
       isGitRepo: isGit,
       gitBranch: branch,
       defaultExecutor: opts?.defaultExecutor ?? "codex",
@@ -217,23 +258,97 @@ export class WorkbenchStore {
       updatedAt: now,
     };
     this.data.projects.unshift(project);
-    this.data.activeProjectId = project.id;
+    if (opts?.setActive !== false) {
+      this.data.activeProjectId = project.id;
+    }
+    if (opts?.persist) {
+      this.save();
+    }
     return project;
+  }
+
+  public createManagedSpaceDir(nameHint?: string): string {
+    const spacesRoot = path.join(this.dataDir, "spaces");
+    fs.mkdirSync(spacesRoot, { recursive: true });
+    const rawSlug = (nameHint || "space")
+      .trim()
+      .replace(/[<>:"/\\|?*\x00-\x1F]+/g, "-")
+      .replace(/\s+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 32);
+    const suffix = crypto.randomBytes(3).toString("hex");
+    const folderName = rawSlug ? `${rawSlug}-${suffix}` : `space-${suffix}`;
+    const fullPath = path.join(spacesRoot, folderName);
+    fs.mkdirSync(fullPath, { recursive: true });
+    return fullPath;
   }
 
   public createProject(input: {
     name?: string;
-    path: string;
+    path?: string;
+    kind?: SpaceKind;
+    managedDir?: boolean;
+    description?: string;
     defaultExecutor?: ExecutorType;
     defaultSandbox?: SandboxMode;
   }): Project {
-    const project = this.ensureProjectForWorkdir(input.path, input);
+    const useManaged = Boolean(input.managedDir || !input.path?.trim());
+    const targetPath = useManaged
+      ? this.createManagedSpaceDir(input.name || input.kind || "workspace")
+      : path.resolve(input.path!.trim());
+    if (!fs.existsSync(targetPath)) {
+      fs.mkdirSync(targetPath, { recursive: true });
+    }
+    const project = this.ensureProjectForWorkdir(targetPath, {
+      ...input,
+      managedDir: useManaged,
+    });
     if (input.name?.trim()) project.name = input.name.trim();
+    if (input.kind) project.kind = input.kind;
+    if (input.description !== undefined) project.description = input.description.trim() || undefined;
     if (input.defaultExecutor) project.defaultExecutor = input.defaultExecutor;
     if (input.defaultSandbox) project.defaultSandbox = input.defaultSandbox;
     this.data.activeProjectId = project.id;
     this.save();
     return project;
+  }
+
+  public updateProject(
+    projectId: string,
+    patch: Partial<{
+      name: string;
+      kind: SpaceKind;
+      description: string;
+      defaultExecutor: ExecutorType;
+      defaultSandbox: SandboxMode;
+    }>
+  ): Project | null {
+    const proj = this.data.projects.find((p) => p.id === projectId);
+    if (!proj) return null;
+    if (patch.name !== undefined && patch.name.trim()) proj.name = patch.name.trim();
+    if (patch.kind !== undefined) proj.kind = patch.kind;
+    if (patch.description !== undefined) proj.description = patch.description.trim() || undefined;
+    if (patch.defaultExecutor !== undefined) proj.defaultExecutor = patch.defaultExecutor;
+    if (patch.defaultSandbox !== undefined) proj.defaultSandbox = patch.defaultSandbox;
+    proj.updatedAt = new Date().toISOString();
+    this.save();
+    return proj;
+  }
+
+  public ensureDefaultSpace(): Project {
+    if (this.data.activeProjectId) {
+      const active = this.data.projects.find((p) => p.id === this.data.activeProjectId);
+      if (active) return active;
+    }
+    if (this.data.projects.length > 0) {
+      return this.data.projects[0];
+    }
+    return this.createProject({
+      name: "通用工作空间",
+      kind: "general",
+      managedDir: true,
+      description: "默认托管空间，随时发起即时任务、调研写作或创意制作",
+    });
   }
 
   public deleteProject(projectId: string): boolean {
@@ -316,6 +431,8 @@ export class WorkbenchStore {
         title: p.title,
         goal: p.goal,
         workdir: p.workdir,
+        planKind: p.planKind ?? "workflow",
+        templateId: p.templateId,
         status: p.status,
         executionMode: p.executionMode,
         concurrencyMode: p.concurrencyMode ?? "serial",
@@ -323,12 +440,25 @@ export class WorkbenchStore {
         useWorktree: Boolean(p.useWorktree),
         defaultExecutor: p.defaultExecutor ?? "codex",
         defaultSandbox: p.defaultSandbox,
+        defaultModel: p.defaultModel,
+        defaultReasoningEffort: p.defaultReasoningEffort,
+        executorModels: p.executorModels,
+        executorEfforts: p.executorEfforts,
         archived: p.archived,
         createdAt: p.createdAt,
         updatedAt: p.updatedAt,
         counts,
       };
     });
+  }
+
+  public getPlanExact(planId?: string | null): Plan | null {
+    if (!planId) return null;
+    return this.data.plans.find((p) => p.id === planId) ?? null;
+  }
+
+  public getPlansByProject(projectId: string): Plan[] {
+    return this.data.plans.filter((p) => p.projectId === projectId);
   }
 
   public getPlan(planId?: string | null): Plan | null {
@@ -365,7 +495,9 @@ export class WorkbenchStore {
     projectId?: string;
     title: string;
     goal: string;
-    workdir: string;
+    workdir?: string;
+    planKind?: PlanKind;
+    templateId?: string;
     executionMode?: ExecutionMode;
     concurrencyMode?: ConcurrencyMode;
     maxConcurrency?: number;
@@ -374,12 +506,16 @@ export class WorkbenchStore {
     defaultSandbox?: SandboxMode;
     defaultModel?: string;
     defaultReasoningEffort?: string;
+    executorModels?: Partial<Record<ExecutorType, string>>;
+    executorEfforts?: Partial<Record<ExecutorType, string>>;
     tasks?: Array<{
       title: string;
+      role?: string;
       description?: string;
       prompt: string;
       acceptanceCriteria?: string;
       dependsOnIndices?: number[];
+      injectUpstreamContext?: boolean;
       executor?: ExecutorType;
       sandbox?: SandboxMode;
       model?: string;
@@ -393,16 +529,36 @@ export class WorkbenchStore {
     const executionMode: ExecutionMode = input.executionMode ?? "confirm_then_auto";
     const concurrencyMode: ConcurrencyMode = input.concurrencyMode ?? "serial";
     const maxConcurrency = Math.min(Math.max(Math.round(input.maxConcurrency ?? 3), 1), 6);
-    const useWorktree = Boolean(input.useWorktree ?? false);
 
     let project = input.projectId
       ? this.data.projects.find((p) => p.id === input.projectId)
       : undefined;
     if (!project) {
-      project = this.ensureProjectForWorkdir(input.workdir, {
-        defaultExecutor,
-        defaultSandbox,
-      });
+      if (input.workdir?.trim()) {
+        project = this.ensureProjectForWorkdir(input.workdir.trim(), {
+          defaultExecutor,
+          defaultSandbox,
+        });
+      } else {
+        project = this.ensureDefaultSpace();
+      }
+    }
+
+    const resolvedWorkdir = path.resolve(input.workdir?.trim() || project.path);
+    const isGit = fs.existsSync(resolvedWorkdir) && Boolean(getGitRepoRoot(resolvedWorkdir));
+    const useWorktree = isGit ? Boolean(input.useWorktree ?? false) : false;
+
+    const executorModels: Partial<Record<ExecutorType, string>> = {
+      ...(input.executorModels ?? {}),
+    };
+    const executorEfforts: Partial<Record<ExecutorType, string>> = {
+      ...(input.executorEfforts ?? {}),
+    };
+    if (input.defaultModel?.trim() && !executorModels[defaultExecutor]) {
+      executorModels[defaultExecutor] = input.defaultModel.trim();
+    }
+    if (input.defaultReasoningEffort?.trim() && !executorEfforts[defaultExecutor]) {
+      executorEfforts[defaultExecutor] = input.defaultReasoningEffort.trim();
     }
 
     const initialTasks = input.tasks ?? [];
@@ -412,23 +568,30 @@ export class WorkbenchStore {
       const dependsOn = (t.dependsOnIndices ?? [])
         .filter((i) => Number.isInteger(i) && i >= 0 && i < generatedIds.length && i !== index)
         .map((i) => generatedIds[i]);
+      const taskExec = t.executor ?? defaultExecutor;
       return {
         id: generatedIds[index],
         order: index + 1,
         title: t.title,
+        role: t.role?.trim() || undefined,
         description: t.description ?? "",
         prompt: t.prompt,
         acceptanceCriteria: t.acceptanceCriteria ?? "",
         dependsOn,
-        executor: t.executor ?? defaultExecutor,
+        injectUpstreamContext:
+          typeof t.injectUpstreamContext === "boolean"
+            ? t.injectUpstreamContext
+            : dependsOn.length > 0,
+        executor: taskExec,
         sandbox: t.sandbox ?? defaultSandbox,
-        model: t.model ?? input.defaultModel,
-        reasoningEffort: t.reasoningEffort ?? input.defaultReasoningEffort,
+        model: t.model?.trim() || undefined,
+        reasoningEffort: t.reasoningEffort?.trim() || undefined,
         cwd: t.cwd,
         status: "pending",
         runCount: 0,
         commandsRun: [],
         changedFiles: [],
+        artifacts: [],
         logs: [],
       };
     });
@@ -438,7 +601,9 @@ export class WorkbenchStore {
       projectId: project.id,
       title: input.title,
       goal: input.goal,
-      workdir: path.resolve(input.workdir || project.path),
+      workdir: resolvedWorkdir,
+      planKind: input.planKind ?? "workflow",
+      templateId: input.templateId,
       status: executionMode === "auto" ? "approved" : "pending_confirmation",
       executionMode,
       concurrencyMode,
@@ -446,8 +611,11 @@ export class WorkbenchStore {
       useWorktree,
       defaultExecutor,
       defaultSandbox,
-      defaultModel: input.defaultModel,
-      defaultReasoningEffort: input.defaultReasoningEffort,
+      defaultModel: input.defaultModel?.trim() || executorModels[defaultExecutor] || undefined,
+      defaultReasoningEffort:
+        input.defaultReasoningEffort?.trim() || executorEfforts[defaultExecutor] || undefined,
+      executorModels: Object.keys(executorModels).length > 0 ? executorModels : undefined,
+      executorEfforts: Object.keys(executorEfforts).length > 0 ? executorEfforts : undefined,
       createdAt: now,
       updatedAt: now,
       tasks,
@@ -460,6 +628,109 @@ export class WorkbenchStore {
     return plan;
   }
 
+  public addQuickTask(input: {
+    projectId?: string;
+    title?: string;
+    role?: string;
+    prompt: string;
+    executor?: ExecutorType;
+    sandbox?: SandboxMode;
+    model?: string;
+    reasoningEffort?: string;
+  }): { project: Project; plan: Plan; task: TaskItem } {
+    let project = input.projectId
+      ? this.data.projects.find((p) => p.id === input.projectId)
+      : undefined;
+    if (!project) {
+      project = this.ensureDefaultSpace();
+    }
+
+    let quickPlan = this.data.plans.find(
+      (p) => p.projectId === project!.id && p.planKind === "quick"
+    );
+    if (!quickPlan) {
+      quickPlan = this.createPlan({
+        projectId: project.id,
+        title: "即时任务流",
+        goal: `${project.name} 的快速即时任务工作流`,
+        workdir: project.path,
+        planKind: "quick",
+        executionMode: "auto",
+        concurrencyMode: "parallel",
+        maxConcurrency: 4,
+        useWorktree: false,
+        defaultExecutor: input.executor ?? project.defaultExecutor ?? "codex",
+        defaultSandbox: input.sandbox ?? project.defaultSandbox ?? "workspace-write",
+        tasks: [],
+      });
+    }
+
+    const cleanPrompt = input.prompt.trim();
+    const autoTitle =
+      input.title?.trim() ||
+      cleanPrompt
+        .split(/\r?\n/)[0]
+        .replace(/^[#*\-\s]+/, "")
+        .slice(0, 30) ||
+      `即时任务 #${quickPlan.tasks.length + 1}`;
+
+    const added = this.addTask(quickPlan.id, {
+      title: autoTitle,
+      role: input.role,
+      description: "",
+      prompt: cleanPrompt,
+      executor: input.executor ?? quickPlan.defaultExecutor,
+      sandbox: input.sandbox ?? quickPlan.defaultSandbox,
+      model: input.model,
+      reasoningEffort: input.reasoningEffort,
+    });
+    if (!added) {
+      throw new Error("创建即时任务失败");
+    }
+
+    this.data.activeProjectId = project.id;
+    this.data.activePlanId = quickPlan.id;
+    this.save();
+    return { project, plan: added.plan, task: added.task };
+  }
+
+  // =====================
+  // Workflow Templates
+  // =====================
+
+  public getTemplates(): WorkflowTemplate[] {
+    const custom = Array.isArray(this.data.customTemplates) ? this.data.customTemplates : [];
+    return [...custom, ...BUILTIN_TEMPLATES];
+  }
+
+  public getTemplateById(id: string): WorkflowTemplate | null {
+    return this.getTemplates().find((t) => t.id === id) ?? null;
+  }
+
+  public saveCustomTemplate(input: Omit<WorkflowTemplate, "id" | "builtin" | "createdAt">): WorkflowTemplate {
+    if (!Array.isArray(this.data.customTemplates)) {
+      this.data.customTemplates = [];
+    }
+    const tpl: WorkflowTemplate = {
+      ...input,
+      id: makeId("tpl"),
+      builtin: false,
+      createdAt: new Date().toISOString(),
+    };
+    this.data.customTemplates.unshift(tpl);
+    this.save();
+    return tpl;
+  }
+
+  public deleteCustomTemplate(templateId: string): boolean {
+    if (!Array.isArray(this.data.customTemplates)) return false;
+    const idx = this.data.customTemplates.findIndex((t) => t.id === templateId);
+    if (idx === -1) return false;
+    this.data.customTemplates.splice(idx, 1);
+    this.save();
+    return true;
+  }
+
   public updatePlanConfig(
     planId: string | undefined,
     patch: Partial<{
@@ -470,6 +741,10 @@ export class WorkbenchStore {
       useWorktree: boolean;
       defaultExecutor: ExecutorType;
       defaultSandbox: SandboxMode;
+      defaultModel: string | null;
+      defaultReasoningEffort: string | null;
+      executorModels: Partial<Record<ExecutorType, string | null>>;
+      executorEfforts: Partial<Record<ExecutorType, string | null>>;
       archived: boolean;
     }>
   ): Plan | null {
@@ -484,6 +759,44 @@ export class WorkbenchStore {
     if (patch.useWorktree !== undefined) plan.useWorktree = Boolean(patch.useWorktree);
     if (patch.defaultExecutor !== undefined) plan.defaultExecutor = patch.defaultExecutor;
     if (patch.defaultSandbox !== undefined) plan.defaultSandbox = patch.defaultSandbox;
+    if ("defaultModel" in patch) {
+      const val = typeof patch.defaultModel === "string" ? patch.defaultModel.trim() : "";
+      plan.defaultModel = val || undefined;
+      plan.executorModels = { ...(plan.executorModels ?? {}) };
+      if (val) plan.executorModels[plan.defaultExecutor] = val;
+      else delete plan.executorModels[plan.defaultExecutor];
+    }
+    if ("defaultReasoningEffort" in patch) {
+      const val = typeof patch.defaultReasoningEffort === "string" ? patch.defaultReasoningEffort.trim() : "";
+      plan.defaultReasoningEffort = val || undefined;
+      plan.executorEfforts = { ...(plan.executorEfforts ?? {}) };
+      if (val) plan.executorEfforts[plan.defaultExecutor] = val;
+      else delete plan.executorEfforts[plan.defaultExecutor];
+    }
+    if (patch.executorModels && typeof patch.executorModels === "object") {
+      const next = { ...(plan.executorModels ?? {}) };
+      for (const exec of ["codex", "claude"] as ExecutorType[]) {
+        if (exec in patch.executorModels) {
+          const val = typeof patch.executorModels[exec] === "string" ? patch.executorModels[exec]!.trim() : "";
+          if (val) next[exec] = val;
+          else delete next[exec];
+        }
+      }
+      plan.executorModels = Object.keys(next).length > 0 ? next : undefined;
+      plan.defaultModel = next[plan.defaultExecutor];
+    }
+    if (patch.executorEfforts && typeof patch.executorEfforts === "object") {
+      const next = { ...(plan.executorEfforts ?? {}) };
+      for (const exec of ["codex", "claude"] as ExecutorType[]) {
+        if (exec in patch.executorEfforts) {
+          const val = typeof patch.executorEfforts[exec] === "string" ? patch.executorEfforts[exec]!.trim() : "";
+          if (val) next[exec] = val;
+          else delete next[exec];
+        }
+      }
+      plan.executorEfforts = Object.keys(next).length > 0 ? next : undefined;
+      plan.defaultReasoningEffort = next[plan.defaultExecutor];
+    }
     if (patch.archived !== undefined) plan.archived = patch.archived;
     plan.updatedAt = new Date().toISOString();
     this.save();
@@ -507,10 +820,12 @@ export class WorkbenchStore {
     planId: string | undefined,
     input: {
       title: string;
+      role?: string;
       description?: string;
       prompt: string;
       acceptanceCriteria?: string;
       dependsOn?: string[];
+      injectUpstreamContext?: boolean;
       executor?: ExecutorType;
       sandbox?: SandboxMode;
       model?: string;
@@ -520,23 +835,30 @@ export class WorkbenchStore {
   ): { plan: Plan; task: TaskItem } | null {
     const plan = this.getPlan(planId);
     if (!plan) return null;
+    const dependsOn = input.dependsOn ?? [];
     const task: TaskItem = {
       id: makeId("task"),
       order: plan.tasks.length + 1,
       title: input.title,
+      role: input.role?.trim() || undefined,
       description: input.description ?? "",
       prompt: input.prompt,
       acceptanceCriteria: input.acceptanceCriteria ?? "",
-      dependsOn: input.dependsOn ?? [],
+      dependsOn,
+      injectUpstreamContext:
+        typeof input.injectUpstreamContext === "boolean"
+          ? input.injectUpstreamContext
+          : dependsOn.length > 0,
       executor: input.executor ?? plan.defaultExecutor ?? "codex",
       sandbox: input.sandbox ?? plan.defaultSandbox,
-      model: input.model ?? plan.defaultModel,
-      reasoningEffort: input.reasoningEffort ?? plan.defaultReasoningEffort,
+      model: input.model?.trim() || undefined,
+      reasoningEffort: input.reasoningEffort?.trim() || undefined,
       cwd: input.cwd,
       status: "pending",
       runCount: 0,
       commandsRun: [],
       changedFiles: [],
+      artifacts: [],
       logs: [],
     };
     plan.tasks.push(task);
@@ -551,10 +873,12 @@ export class WorkbenchStore {
     taskId: string,
     patch: Partial<{
       title: string;
+      role: string;
       description: string;
       prompt: string;
       acceptanceCriteria: string;
       dependsOn: string[];
+      injectUpstreamContext: boolean;
       executor: ExecutorType;
       sandbox: SandboxMode;
       model: string | undefined;
@@ -568,14 +892,27 @@ export class WorkbenchStore {
     if (!found) return null;
     const { plan, task } = found;
     if (patch.title !== undefined) task.title = patch.title;
+    if (patch.role !== undefined) task.role = patch.role.trim() || undefined;
     if (patch.description !== undefined) task.description = patch.description;
     if (patch.prompt !== undefined) task.prompt = patch.prompt;
     if (patch.acceptanceCriteria !== undefined) task.acceptanceCriteria = patch.acceptanceCriteria;
     if (patch.dependsOn !== undefined) task.dependsOn = patch.dependsOn;
+    if (patch.injectUpstreamContext !== undefined) {
+      task.injectUpstreamContext = Boolean(patch.injectUpstreamContext);
+    }
     if (patch.executor !== undefined) {
-      if (task.executor !== patch.executor && task.sessionExecutor && task.sessionExecutor !== patch.executor) {
-        task.sessionId = undefined;
-        task.sessionExecutor = undefined;
+      if (task.executor !== patch.executor) {
+        if (task.sessionExecutor && task.sessionExecutor !== patch.executor) {
+          task.sessionId = undefined;
+          task.sessionExecutor = undefined;
+        }
+        // Prevent a model/effort from another executor leaking across executors
+        if (!("model" in patch)) {
+          task.model = undefined;
+        }
+        if (!("reasoningEffort" in patch)) {
+          task.reasoningEffort = undefined;
+        }
       }
       task.executor = patch.executor;
     }

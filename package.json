@@ -7,8 +7,11 @@
     "build:daemon": "esbuild daemon/src/index.ts --bundle --platform=node --format=esm --target=node20 --outfile=dist/daemon.mjs",
     "build:web": "vite build --config web/vite.config.ts",
     "build": "npm run build:daemon && npm run build:web",
+    "install:plugin": "node scripts/sync-plugin.mjs",
+    "sync:plugin": "node scripts/sync-plugin.mjs",
+    "restart:daemon": "node scripts/sync-plugin.mjs --restart-only",
     "start": "node dist/daemon.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit && tsc --noEmit -p plugin/tsconfig.json"
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
